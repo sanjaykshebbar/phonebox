@@ -82,7 +82,7 @@ export const $ = (id) => document.getElementById(id);
 // the panel's own frames receive (MainActivity.bridgeKey). This wrapper adds it.
 const BRIDGE = ['battery', 'buzz', 'buzzAtStrength', 'haptic', 'is24Hour', 'pcs', 'connectionSettings', 'selectPc', 'forgetPc', 'setBrightness', 'setHomeScreen', 'setOrientation',
   'setPinned', 'setVolumeKeys', 'setStandby', 'setLanguage', 'transport', 'sensors', 'version', 'canListen', 'listen', 'stopListening', 'cancelListening', 'trackpad', 'canWake', 'wakePc', 'openBridge', 'phoneMedia', 'phoneMediaArt', 'phoneMediaControl', 'phoneAudio', 'phoneVolume', 'phoneMute', 'openGitHubPullRequest', 'nextAlarm', 'openAlarms', 'setTorch',
-  'phoneApps', 'launchApp', 'updateApp'];
+  'phoneApps', 'launchApp', 'updateApp', 'readPcDashboard', 'dashboardPcs'];
 export const bridge = typeof Android === 'undefined' ? null : Object.fromEntries(BRIDGE.filter((m) => typeof Android[m] === 'function')
   .map((m) => [m, (...args) => Android[m](window.__phoneboxKey || '', ...args)]));
 // Live preview inside the agent's layout editor: the layout comes from the editor (unsaved), not from the agent.
@@ -124,6 +124,7 @@ let writeBarrier = 0; // config reads numbered below this started before the pan
 export let online = null;
 export let lastTouch = Date.now();
 export let lastUserTouch = 0;     // last real touch or key (rules wait a while after it)
+let lastFrameTouch = 0;           // Custom HTML touches also pause rotation, but don't defer rule switches
 export let wakeUntil = 0;
 export let rulesPaused = null;    // unix ms until which the agent's rules are paused
 export let nightOn = null;
@@ -1493,6 +1494,7 @@ export const Q_STYLE = {
   claude: { color: '#d97757', light: '#8f432d', logo: '✳' },
   codex: { color: '#e5e7eb', light: '#161616', logo: '◎' },
   cursor: { color: '#67e8f9', light: '#176473', logo: '◆' },
+  freellmapi: { color: '#6ee7b7', light: '#047857', logo: '∑' },
   grok: { color: '#f8fafc', light: '#333333', logo: '✶' },
   ollama: { color: '#a5b4fc', light: '#4338ca', logo: '◉' },
   vibe: { color: '#9b59b6', light: '#6c3483', logo: '◇' },
@@ -2425,6 +2427,7 @@ export function buildLayout() {
     pausedPageId = null;
   }
   buildDots();
+  applyCustomFont(); // the widgets drawn now decide whether the custom font is needed
   curPage = -1;
   goPage(idx, true);
   requestAnimationFrame(() => setActive(true));
@@ -2795,7 +2798,7 @@ export let snapTimer = 0;
 let goingTo = null; // { page, until }
 /** A touch inside a Custom HTML widget's frame (#1015), which the panel's own listeners never see. Like the frame's
  *  phonebox.goto(), it only restarts the idle timer, so a widget's page can do no more with it than it already could. */
-export function noteFrameTouch() { lastTouch = Date.now(); }
+export function noteFrameTouch() { lastTouch = lastFrameTouch = Date.now(); }
 /** The width of one page: the pager's, which a docked side page bar makes narrower than the window. */
 const pageWidth = () => pager.clientWidth || window.innerWidth;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -3050,7 +3053,7 @@ export function rotationDue(now = Date.now()) {
   if ($('approval') && !$('approval').hidden) return null;
   if (sheet || !$('overview').hidden) return null;
   if (nightOn) return null;
-  if (now - lastUserTouch < (d.touchGraceSec ?? 20) * 1000) return null;
+  if (now - Math.max(lastUserTouch, lastFrameTouch) < (d.touchGraceSec ?? 20) * 1000) return null;
   const list = rotationPages();
   if (!list) return null;
   return list[(list.indexOf(pages[curPage]?.id) + 1) % list.length];
@@ -4016,6 +4019,65 @@ function applyWallpaper(w = {}) {
   } else if (rev !== wallpaperWant) loadWallpaper(rev);
 }
 
+// The custom font (Appearance › Font): one uploaded font file, for the widgets whose appearance font is Custom
+// (appearance.js names it "PB Custom"). It is fetched here, with the panel header a stylesheet's own request could not
+// carry, and registered once it has loaded; until then, and without one, those widgets keep the original font. A load
+// that fails is tried again, later each time, like the wallpaper's.
+let customFontRev = null;   // the revision in use
+let customFontWant = null;  // the revision being loaded
+let customFontFace = null;
+let customFontRetry = 0, customFontWait = 0;
+
+function dropCustomFont() {
+  if (customFontFace) document.fonts.delete(customFontFace);
+  customFontFace = customFontRev = null;
+  document.documentElement.removeAttribute('data-custom-font');
+}
+async function loadCustomFont(font) {
+  const rev = font.rev;
+  if (rev !== customFontWant) customFontWait = 0;
+  customFontWant = rev;
+  clearTimeout(customFontRetry);
+  try {
+    const r = await fetch(`${API}/font?v=${encodeURIComponent(rev)}`, { headers: PANEL_HEADERS });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const bytes = await r.arrayBuffer();
+    // a variable font draws every weight itself; any other is the regular weight, and the browser thickens bold
+    let face;
+    try { face = new FontFace('PB Custom', bytes, font.variable ? { weight: '1 1000' } : {}); }
+    catch (_) { face = new FontFace('PB Custom', bytes); } // a WebView without weight ranges (before Chromium 62)
+    await face.load();
+    if (customFontWant !== rev) return;
+    dropCustomFont();
+    document.fonts.add(face);
+    document.documentElement.setAttribute('data-custom-font', ''); // appearance.css applies it from now on
+    customFontFace = face;
+    customFontRev = rev;
+    customFontWant = null;
+    customFontWait = 0;
+  } catch (_) {
+    if (customFontWant !== rev) return;
+    customFontWait = Math.min(300_000, customFontWait ? customFontWait * 2 : 5_000);
+    customFontRetry = setTimeout(() => { if (customFontWant === rev) loadCustomFont(font); }, customFontWait);
+  }
+}
+// a widget the layout has drawn uses Custom font: only then is the file (up to 4 MB) downloaded. buildLayout asks
+// again, so a widget that only shows once the phone is turned starts the download then.
+function customFontUsed() {
+  return mounted.some((m) => m.ctx.appearance?.font === 'custom');
+}
+function applyCustomFont() {
+  const font = cfg.customFont;
+  const stop = () => { customFontWant = null; clearTimeout(customFontRetry); customFontWait = 0; };
+  if (!font?.rev || typeof FontFace === 'undefined' || !document.fonts || !customFontUsed()) { stop(); dropCustomFont(); return; }
+  if (font.rev === customFontRev) stop(); // back to the font in use while another was loading
+  else if (font.rev !== customFontWant) {
+    // another file: the old one goes now, so a new one that fails to load leaves the original font, not the old file
+    dropCustomFont();
+    loadCustomFont(font);
+  }
+}
+
 function applyTheme() {
   const theme = cfg.display?.theme;
   const name = ['amoled', 'midnight', 'warm', 'graphite', 'white', 'instrument', 'terminal', 'neumorphism', 'depth'].includes(theme) ? theme : 'default';
@@ -4045,6 +4107,7 @@ export function applyDisplay() {
   artTint = d.artTint !== false;
   if (before !== DEFAULT_AMBIENT || beforeTint !== artTint || !artTint) setAmbient(artTint ? currentArtColor : null);
   applyWallpaper(d.wallpaper);
+  applyCustomFont();
   const fill = d.widgetFill ?? 100;
   document.body.style.setProperty('--global-tile-fill', String(Math.max(0, Math.min(100, fill)) / 100));
   document.body.classList.toggle('no-shadows', d.noShadows === true);
@@ -4077,19 +4140,23 @@ export async function loadConfig() {
   try {
     const r = await api('/config');
     if (request < appliedConfigRequest || request < writeBarrier) return;
+    const language = r.config?.display?.language;
+    const loadingLanguage = I18n && !I18n.hasLanguage(language);
+    if (loadingLanguage) await I18n.loadLanguage(language);
+    if (request < appliedConfigRequest || request < writeBarrier) return;
     const before = JSON.stringify(cfg);
     const previousCharge = cfg.charge;
     const first = cfgVersion === null;
     cfg = { ...DEFAULT_CFG, ...r.config };
     cfgVersion = r.version;
     appliedConfigRequest = request;
-    if (first || JSON.stringify(cfg) !== before) {
+    if (first || loadingLanguage || JSON.stringify(cfg) !== before) {
       store.set('cfg', cfg);
       if (JSON.stringify(previousCharge) !== JSON.stringify(cfg.charge)) refreshBatteryReminder?.();
-      if (JSON.stringify(cfg) !== before) {
+      if (loadingLanguage || JSON.stringify(cfg) !== before) {
         nightBeforeBuild();
-        buildLayout();
         applyDisplay();
+        buildLayout();
       }
       loadWeather();
     }
@@ -4410,13 +4477,17 @@ poll();
 
 if (PREVIEW) {
   let weatherKey = '';
-  window.addEventListener('message', (e) => {
+  let previewRequest = 0;
+  window.addEventListener('message', async (e) => {
     if (e.origin !== location.origin || e.data?.type !== 'phonebox-preview') return;
+    const request = ++previewRequest;
     const c = e.data.config || {};
+    if (I18n && !I18n.hasLanguage(c.display?.language)) await I18n.loadLanguage(c.display?.language);
+    if (request !== previewRequest) return;
     // no night screen and no idle return in the preview
     cfg = { ...DEFAULT_CFG, ...c, night: { ...(c.night || {}), enabled: false }, display: { ...(c.display || {}), idleReturnSec: 0 } };
-    buildLayout();
     applyDisplay();
+    buildLayout();
     const wk = JSON.stringify(cfg.weather);
     if (wk !== weatherKey) { weatherKey = wk; loadWeather(); }
     // the editor's page index counts hidden pages too; the panel only has the shown ones

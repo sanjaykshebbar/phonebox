@@ -100,6 +100,8 @@ public sealed class AgentConfig
     public SlackConfig Slack { get; set; } = new();
     /// <summary>Ollama Cloud quotas: the API key is write-only and stays on this computer (OLLAMA_API_KEY is used without one).</summary>
     public OllamaConfig Ollama { get; set; } = new();
+
+    public FreeLlmApiConfig FreeLlmApi { get; set; } = new();
     /// <summary>An MQTT broker the agent connects to (off by default). Like the Home Assistant token, none of it goes to the phone.</summary>
     public MqttConfig Mqtt { get; set; } = new();
     /// <summary>Klipper printers on the local network, read through Moonraker (off by default). The phone gets their names and state, never their addresses or API keys.</summary>
@@ -149,9 +151,11 @@ public sealed class AgentConfig
     /// <param name="bridgeExists">Whether this computer has a phone bridge at all (null uses the platform default).</param>
     /// <param name="pagePicture">A page's own uploaded picture revision by page id (null without one), sent as text like
     /// <paramref name="wallpaperRev"/>; asked only for a page whose photo background uses its own picture.</param>
+    /// <param name="customFont">The uploaded custom font's revision and whether it is a variable font (null without one).</param>
     public object ToPublic(string? deviceId = null, Func<Shortcut, (long? Rev, bool Upload)>? shortcutIcon = null,
         long? wallpaperRev = null, bool standbyForPhone = false, bool? bridgeExists = null,
-        Func<string, long?>? pagePicture = null, Func<string, long?>? soundRev = null) => new
+        Func<string, long?>? pagePicture = null, Func<string, long?>? soundRev = null,
+        (long Revision, bool Variable)? customFont = null) => new
     {
         weather = Weather,
         codexBar = CodexBar,
@@ -160,6 +164,8 @@ public sealed class AgentConfig
         // this device's own home page (Settings › Phones), when it has one among the pages it shows
         homePage = HomePageFor(deviceId),
         wallpaperRev = wallpaperRev?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        // the uploaded custom font (null without one), for the widgets whose appearance font is "custom"
+        customFont = Program.PublicFont(customFont),
         soundRevs = soundRev is null ? null : new
         {
             finish = soundRev("finish")?.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -245,6 +251,9 @@ public sealed class AgentConfig
     /// Ollama is not in the default provider list, so this stays false until someone picks it.
     /// </summary>
     public bool ShowOllamaQuota() => ShowProviderQuota("ollama");
+
+    public bool ShowFreeLlmApiUsage() => Widgets(enabledPagesOnly: true)
+        .Any(w => w.Type is "codexbar" or "quotas" && WidgetIncludesProvider(w, FreeLlmApiConfig.ProviderId));
 
     /// <summary>
     /// True when an enabled page (including enabled Smart Stack children) shows Vibe quotas: a Quotas or CodexBar
@@ -1168,6 +1177,7 @@ public sealed partial class ConfigStore(string path)
         var kept = MqttConfig.KeepPassword(proposed, current.Mqtt);
         kept |= SlackConfig.KeepToken(proposed, current.Slack);
         kept |= OllamaConfig.KeepApiKey(proposed, current.Ollama);
+        kept |= FreeLlmApiConfig.KeepApiKey(proposed, current.FreeLlmApi);
         kept |= KlipperConfig.KeepApiKeys(proposed, current.Klipper);
         kept |= BambuConfig.KeepAccessCodes(proposed, current.Bambu);
         kept |= OctoPrintConfig.KeepApiKeys(proposed, current.OctoPrint);
@@ -1321,8 +1331,9 @@ public sealed partial class ConfigStore(string path)
         {
             if (string.IsNullOrWhiteSpace(s.Cmd)) return $"Shortcut '{s.Label}' has no command";
             if (s.Cmd == "builtin:wake" && WakeOnLan.ParseArgs(s.Args, out _, out _) is { } wakeError) return $"Shortcut '{s.Label}': {wakeError}";
-            // a toggle's off action runs through the same path while the toggle is on
-            if (s.OffCmd == "builtin:wake" && WakeOnLan.ParseArgs(s.OffArgs, out _, out _) is { } offWakeError) return $"Shortcut '{s.Label}' (off action): {offWakeError}";
+            // A toggle with separate off arguments can reuse its main command.
+            var offCmd = s.OffCmd ?? (s.Toggle && s.OffArgs is not null ? s.Cmd : null);
+            if (offCmd == "builtin:wake" && WakeOnLan.ParseArgs(s.OffArgs, out _, out _) is { } offWakeError) return $"Shortcut '{s.Label}' (off action): {offWakeError}";
         }
         if (cfg.Console.Profiles.Count > AppConsole.MaxProfiles) return $"The app console has more than {AppConsole.MaxProfiles} apps";
         foreach (var p in cfg.Console.Profiles)
@@ -1364,8 +1375,8 @@ public sealed partial class ConfigStore(string path)
         c.Weather.Model = WeatherModelJsonConverter.Normalize(c.Weather.Model);
         c.CodexBar ??= new();
         // The same ids as the checkboxes in settings.html (cb_claude, cb_codex, cb_antigravity, cb_grok, cb_ollama, cb_vibe,
-        // cb_opencode). OpenCode's quota comes from CodexBar (codexbar usage --provider opencode) (#1295).
-        c.CodexBar.Providers = (c.CodexBar.Providers ?? []).Where(p => p is "claude" or "codex" or "antigravity" or "grok" or "ollama" or "vibe" or "opencode").Distinct().ToArray();
+        // cb_opencode and cb_freellmapi). OpenCode's quota comes from CodexBar (codexbar usage --provider opencode) (#1295).
+        c.CodexBar.Providers = (c.CodexBar.Providers ?? []).Where(p => p is "claude" or "codex" or "antigravity" or "grok" or "ollama" or "vibe" or "opencode" or FreeLlmApiConfig.ProviderId).Distinct().ToArray();
         c.CodexBar.PageSize = Math.Clamp(c.CodexBar.PageSize, 0, 6);
         c.CodexBar.RotateInterval = Math.Clamp(c.CodexBar.RotateInterval, 2, 300);
         c.Night ??= new();
@@ -1576,6 +1587,9 @@ public sealed partial class ConfigStore(string path)
         c.Slack.Token = string.IsNullOrWhiteSpace(c.Slack.Token) ? null : c.Slack.Token.Trim();
         c.Ollama ??= new();
         c.Ollama.ApiKey = string.IsNullOrWhiteSpace(c.Ollama.ApiKey) ? null : c.Ollama.ApiKey.Trim();
+        c.FreeLlmApi ??= new();
+        c.FreeLlmApi.BaseUrl = FreeLlmApiConfig.UsageEndpoint(c.FreeLlmApi.BaseUrl) is null ? "" : c.FreeLlmApi.BaseUrl.Trim();
+        c.FreeLlmApi.ApiKey = FreeLlmApiConfig.NormalizeKey(c.FreeLlmApi.ApiKey);
         if (string.IsNullOrWhiteSpace(c.Obs.Url)) c.Obs.Url = ObsConfig.DefaultUrl;
         c.HomeAssistant ??= new();
         c.HomeAssistant.Url = string.IsNullOrWhiteSpace(c.HomeAssistant.Url) ? null : c.HomeAssistant.Url.Trim().TrimEnd('/');

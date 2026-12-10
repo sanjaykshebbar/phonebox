@@ -383,15 +383,23 @@ It sends no intake data to the desktop agent or an external service.
 
 WorkBuddy sessions and phone approvals are off by default. When enabled, WorkBuddy session cards use local status files,
 the chat transcripts beside them and workspace names. The status files are read first, and a chat whose status row is
-listed wins; a chat with no status row at all — WorkBuddy 5.12 answers chats without writing them, and a listed row is
-never replaced by its transcript — is looked for in
+listed wins — a listed row is never replaced by its transcript, but while chat-title sharing is on the row may be
+named from the chat's own title, which is read from the transcript beside it. A chat with no status row at all —
+WorkBuddy 5.12 answers chats without writing them — is looked for in
 `~/.workbuddy/projects/<workspace>/<sessionId>.jsonl`, where a window at the file's end (starting at 64 KiB and
 growing, only while no complete record is in it, up to an 8 MiB tail cap) is decoded into a temporary
 buffer, and only the file's own name, its write time, a workspace record's `cwd`, the
-turn's own end and whether that turn succeeded are kept from it. The tail's
+turn's own end, whether that turn succeeded and, when the window holds one, the chat's
+own title record are kept from it. The transcript tail cache is memory-only. When chat-title sharing and phone
+approvals are enabled, the local agent log can include the chat title as the approval name. Turning off
+chat-title sharing leaves earlier log entries in place. The tail's
 last record can hold message text or tool output, so that text is decoded in the temporary buffer as part of
 parsing the record — but only those fields leave it: the conversation is never shown, stored or sent, and a
-transcript older than three hours is not opened at all. When an enabled AI sessions widget allows
+transcript older than three hours is not opened at all. With chat-title sharing off the tail is still read to
+know the chat exists and how its last turn ended — the row keeps the workspace's own name, and no
+title is taken from the transcript: a title found in the tail is still held in that memory
+cache, but with sharing off it is never used as the row's name, and the row is never named
+by it. When an enabled AI sessions widget allows
 WorkBuddy phone approvals, the hook sends pending
 prompt details (session ID, workspace, working directory, tool, action details and any description) to the local
 agent. The paired phone receives the prompt and replies over USB or pinned TLS over Wi-Fi. Turn off **Ask on
@@ -531,6 +539,7 @@ but only while a page shows it, and the Ollama quota check (below, off by defaul
 | Album art on Linux | The artwork address your music player reports | The request to that address |
 | OSC controls (Control Deck) | The OSC host and port you configure, over UDP | The control value |
 | Antigravity quota through its CLI | Whatever the Antigravity CLI contacts with its own sign-in (PhoneBox only starts it) | Decided by the CLI |
+| FreeLLMAPI usage (off by default) | `GET /v1/usage` on the proxy address set in **Settings › AI quotas & CodexBar** (loopback HTTP or HTTPS), up to once every three minutes while an enabled page shows a FreeLLMAPI card. Remove the unified proxy key or take FreeLLMAPI out of the shared and any per-widget providers to stop the requests | The unified proxy key as a bearer token. The key is kept in this computer's `config.json` and stays out of settings replies, the log and the phone. The phone displays the billing month, reset time and aggregate token and request totals |
 | Webhooks | Inbound only: scripts and services you set up post to the agent | Nothing is sent out |
 | Setup scripts (`setup.ps1`, `setup.sh`), when you run them | `raw.githubusercontent.com` (the script), `api.github.com` and `github.com` (release info and downloads); only for what is missing and after asking: winget, Homebrew or your distribution's package servers, or `dl.google.com` (adb) | The requests themselves; nothing about you or the computer. With `gh` 2.93.0 or later signed in, the GitHub CLI checks the build provenance with its own sign-in, which also contacts `tuf-repo.github.com` and Sigstore's servers (`tuf-repo-cdn.sigstore.dev`) |
 
