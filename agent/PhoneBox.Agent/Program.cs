@@ -86,6 +86,7 @@ builder.Services.AddSingleton<AppCatalog>();
 builder.Services.AddSingleton(_ => new ShortcutIconUploads(Path.Combine(configDir, "icons")));
 builder.Services.AddSingleton(_ => new SoundUploads(Path.Combine(configDir, "sounds")));
 builder.Services.AddSingleton(_ => new WallpaperStore(configDir));
+builder.Services.AddSingleton(_ => new FontStore(configDir));
 builder.Services.AddSingleton(_ => new PagePictures(Path.Combine(configDir, "page-pictures")));
 builder.Services.AddSingleton<PairingCodes>();
 // The iOS app's cable link: usbmuxd reaches the app's loopback relay, and each authenticated pipe carries the
@@ -474,6 +475,7 @@ app.MapGet("/api/settings", (HttpRequest req, ConfigStore cfg, HttpResponse res)
     MqttConfig.Redact(settings);
     SlackConfig.Redact(settings); // the Slack token too: "tokenSet" instead
     OllamaConfig.Redact(settings); // and the Ollama API key: "apiKeySet" instead
+    FreeLlmApiConfig.Redact(settings);
     KlipperConfig.Redact(settings); // and each Klipper printer's API key: "apiKeySet" instead
     BambuConfig.Redact(settings); // and each Bambu printer's access code: "accessCodeSet" instead
     OctoPrintConfig.Redact(settings); // and each OctoPrint printer's API key: "apiKeySet" instead
@@ -508,6 +510,8 @@ app.MapPut("/api/settings", async (HttpRequest req, ConfigStore cfg, ControlDeck
     // a typed site that cannot be used must not be dropped on save: report it while the user can still fix it
     if (WebsiteConfig.Invalid(proposed?.Websites) is { } siteError)
         return Results.BadRequest(new { error = siteError });
+    if (proposed?.FreeLlmApi?.BaseUrl is { } proxyUrl && !string.IsNullOrWhiteSpace(proxyUrl) && FreeLlmApiConfig.UsageEndpoint(proxyUrl) is null)
+        return Results.BadRequest(new { error = FreeLlmApiConfig.InvalidAddressMessage });
     if (ComputerTimeConfig.Invalid(proposed?.ComputerTime) is { } timeError)
         return Results.BadRequest(new { error = timeError });
     if (proposed?.Steam is { } steam)
@@ -619,6 +623,7 @@ app.MapGet("/api/info", (AdbReverse adb, ConfigStore cfg, SystemMonitor monitor)
 {
     version = AppPaths.Version,
     os = AppPaths.Os,
+    phoneWebcam = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000),
     sensors = new { lhm = monitor.LhmStatus },
     configPath = cfg.Path,
     logPath = AppPaths.LogPath,
@@ -1427,7 +1432,7 @@ app.MapGet("/api/spectrum", (SpectrumAnalyzer spectrum) =>
 app.MapGet("/api/widget/{page}/{widget}", (string page, string widget, bool? force, CommandRunner runner) =>
     runner.Get(page, widget, force == true) is { } r ? Results.Json(r) : Results.NotFound());
 
-app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads icons, SoundUploads sounds, WallpaperStore wallpaper, PagePictures pagePictures) =>
+app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads icons, SoundUploads sounds, WallpaperStore wallpaper, PagePictures pagePictures, FontStore font) =>
 {
     var (settings, version) = cfg.GetLive();
     var standby = req.HttpContext.Connection.LocalPort == usb.Port && usb.MatchesPhone(settings.DeviceSerial, req.Headers.Authorization);
@@ -1436,8 +1441,33 @@ app.MapGet("/api/config", (ConfigStore cfg, HttpRequest req, ShortcutIconUploads
         version = version.ToString(CultureInfo.InvariantCulture),
         config = settings.ToPublic(req.Headers["X-PhoneBox-Device"].ToString(),
             s => icons.Revision(s.Id) is { } up ? (up, true) : (ShortcutIcons.Revision(s), false), wallpaper.Revision(), standby,
-            pagePicture: pagePictures.Revision, soundRev: sounds.Revision)
+            pagePicture: pagePictures.Revision, soundRev: sounds.Revision, customFont: font.Info())
     });
+});
+
+// The custom font (Appearance › Font › Custom font), for widgets whose appearance font is "custom". The panel asks with
+// ?v=<revision>, so the file may be kept for good, like the wallpaper.
+app.MapGet("/api/font", (FontStore font, HttpResponse res, string? v) =>
+{
+    if (font.Read(v) is not { } found) return Results.NotFound();
+    res.Headers.CacheControl = v is null ? "no-store" : "private, max-age=31536000, immutable";
+    res.Headers.XContentTypeOptions = "nosniff";
+    return Results.File(found.Bytes, found.ContentType);
+});
+// What the settings page shows and hands to its live preview; uploading and removing are local only like the
+// wallpaper's, and bump the settings version so connected phones load the new font.
+app.MapGet("/api/settings/font", (FontStore font) => Results.Json(new { font = PublicFont(font.Info()) }));
+app.MapPost("/api/settings/font", (HttpRequest req, ConfigStore cfg, FontStore font) => UploadFontAsync(req, cfg, font));
+app.MapDelete("/api/settings/font", (HttpRequest req, ConfigStore cfg, FontStore font) =>
+{
+    lock (IconCommit)
+    {
+        if (cfg.VersionConflict(req.Headers["X-Config-Version"])) return Results.Json(new { error = ConfigStore.Conflict }, statusCode: StatusCodes.Status409Conflict);
+        var error = font.Remove();
+        cfg.Touch(); // also when a file stayed: the panel must load whatever is there now
+        return error is null ? Results.Ok(new { version = cfg.VersionText })
+            : Results.Json(new { error, version = cfg.VersionText }, statusCode: StatusCodes.Status409Conflict);
+    }
 });
 
 // The panel's wallpaper (Settings › Display), or with ?page=<id> that page's own picture (its photo background's "A
@@ -1890,6 +1920,32 @@ public partial class Program
             {
                 // a save that failed halfway can still have changed the picture served: the panels must hear of it
                 if (Revision() == before) return Results.BadRequest(new { error = err });
+                cfg.Touch();
+                return Results.Json(new { error = err, version = cfg.VersionText }, statusCode: StatusCodes.Status409Conflict);
+            }
+            cfg.Touch();
+            return Results.Ok(new { version = cfg.VersionText });
+        }
+    }
+
+    /// <summary>The custom font as the panel gets it; the revision is text, like the wallpaper's.</summary>
+    internal static object? PublicFont((long Revision, bool Variable)? font) => font is { } f
+        ? new { rev = f.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture), variable = f.Variable } : null;
+
+    /// <summary>The custom font upload (Appearance › Font): the body is the font file, checked by its own bytes.</summary>
+    internal static async Task<IResult> UploadFontAsync(HttpRequest req, ConfigStore cfg, FontStore font)
+    {
+        var configVersion = req.Headers["X-Config-Version"].ToString();
+        if (cfg.VersionConflict(configVersion)) return Results.Json(new { error = ConfigStore.Conflict }, statusCode: StatusCodes.Status409Conflict);
+        var bytes = await WallpaperStore.ReadBounded(req.Body);
+        lock (IconCommit)
+        {
+            if (cfg.VersionConflict(configVersion)) return Results.Json(new { error = ConfigStore.Conflict }, statusCode: StatusCodes.Status409Conflict);
+            var before = font.Info();
+            if (font.Save(bytes) is { } err)
+            {
+                // a save that failed halfway can still have changed the font served: the panels must hear of it
+                if (font.Info() == before) return Results.BadRequest(new { error = err });
                 cfg.Touch();
                 return Results.Json(new { error = err, version = cfg.VersionText }, statusCode: StatusCodes.Status409Conflict);
             }
